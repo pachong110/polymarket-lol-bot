@@ -61,6 +61,8 @@ pub struct Position {
     pub entry_time: f64,
     pub levels_hit: Vec<usize>,
     pub status: String,           // "open" or "closed"
+    #[serde(default)]
+    pub settled: bool,            // true after on-chain CONFIRMED (tokens available to sell)
 }
 
 // ─── Resting Order ──────────────────────────────────────────────────────────
@@ -148,6 +150,16 @@ impl BotState {
 
     pub fn active_count(&self) -> usize {
         self.positions.values().filter(|p| p.status == "open").count()
+    }
+
+    /// Total capital locked in open positions (cost basis).
+    /// Used for trade sizing: trade_size = (bankroll + open_cost) * POSITION_PCT
+    /// This ensures all positions are sized equally regardless of order.
+    pub fn open_positions_cost(&self) -> f64 {
+        self.positions.values()
+            .filter(|p| p.status == "open")
+            .map(|p| p.size_usd)
+            .sum()
     }
 
     pub fn has_position(&self, market_key: &str) -> bool {

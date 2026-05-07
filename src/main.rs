@@ -92,6 +92,12 @@ async fn main() {
     // Initialize executor
     let executor = Arc::new(Mutex::new(Executor::new(config.clone())));
 
+    // Auto-detect bankroll from exchange balance
+    {
+        let mut exec = executor.lock().await;
+        exec.auto_detect_bankroll().await;
+    }
+
     // Startup notification is sent by Executor::new() — no duplicate here
 
     // ─── Spawn Tasks ────────────────────────────────────────────────────────

@@ -43,15 +43,15 @@ impl Config {
     pub fn from_env() -> Self {
         Self {
             position_pct: env_f64("POSITION_PCT", 0.25),
-            ladder_levels: vec![-0.12, -0.25],
+            ladder_levels: vec![-0.08, -0.20],
             level_weights: vec![0.50, 0.50],
             ladder_price_drift: env_f64("LADDER_DRIFT", 0.05),
             pre_drop_min: env_f64("PRE_DROP_MIN", 0.70),
             price_floor: env_f64("PRICE_FLOOR", 0.40),
-            max_concurrent: env_usize("MAX_CONCURRENT", 3),
+            max_concurrent: env_usize("MAX_CONCURRENT", 2),
             max_fills_per_market: env_usize("MAX_FILLS", 2),
             stop_loss_pct: env_f64("STOP_LOSS_PCT", 0.20),
-            profit_target: env_f64("PROFIT_TARGET", 0.10),
+            profit_target: env_f64("PROFIT_TARGET", 0.05),
             recovery_pct: env_f64("RECOVERY_PCT", 0.95),
             max_hold_secs: env_f64("MAX_HOLD_SECS", 300.0),
             min_hold_secs: env_f64("MIN_HOLD_SECS", 0.0),

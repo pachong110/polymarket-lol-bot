@@ -368,6 +368,57 @@ impl LiveClient {
     /// Fetch all open orders for this wallet (paginated).
     /// Uses cursor "MA==" (base64 of "0") as starting point.
     /// Loops until next_cursor == "LTE=" (base64 of "-1" = end).
+    /// Query the CLOB for the wallet's available USDC (collateral) balance.
+    /// Returns balance in dollars (e.g. 37.26).
+    pub async fn get_balance(
+        &self,
+    ) -> Result<f64, Box<dyn std::error::Error + Send + Sync>> {
+        let creds = self.require_creds()?;
+
+        let timestamp = now_secs();
+        let hmac_sig =
+            self.build_hmac_signature(creds, timestamp, "GET", "/balance-allowance", "")?;
+
+        let url = format!(
+            "{}/balance-allowance?asset_type=COLLATERAL",
+            self.clob_host
+        );
+
+        let resp = self
+            .http
+            .get(&url)
+            .header("POLY_ADDRESS", &self.wallet_address)
+            .header("POLY_SIGNATURE", &hmac_sig)
+            .header("POLY_TIMESTAMP", timestamp.to_string())
+            .header("POLY_API_KEY", &creds.api_key)
+            .header("POLY_PASSPHRASE", &creds.passphrase)
+            .send()
+            .await?;
+
+        let status = resp.status();
+        let body = resp.text().await?;
+
+        if !status.is_success() {
+            return Err(
+                format!("get_balance failed: HTTP {} — {}", status, body).into(),
+            );
+        }
+
+        // Response: {"balance":"37263586","allowances":{...}}
+        let parsed: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+            format!("Failed to parse balance: {} — body: {}", e, body)
+        })?;
+
+        let balance_raw: f64 = parsed
+            .get("balance")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0);
+
+        // Balance is in 6-decimal units (USDC)
+        Ok(balance_raw / 1_000_000.0)
+    }
+
     pub async fn get_open_orders(
         &self,
     ) -> Result<Vec<OpenOrder>, Box<dyn std::error::Error + Send + Sync>> {
@@ -525,6 +576,113 @@ impl LiveClient {
         };
 
         Ok(trades)
+    }
+
+    /// Query trades for a specific order ID and return the volume-weighted average fill price.
+    /// This is the ONLY reliable way to get the actual execution price for FAK orders,
+    /// because the order's `price` field just returns the limit price (e.g. 0.01).
+    pub async fn get_trades_for_order(
+        &self,
+        order_id: &str,
+    ) -> Result<f64, Box<dyn std::error::Error + Send + Sync>> {
+        let creds = self.require_creds()?;
+
+        let timestamp = now_secs();
+        let hmac_sig =
+            self.build_hmac_signature(creds, timestamp, "GET", "/data/trades", "")?;
+
+        // Query trades filtered by maker_address, then filter client-side by order_id.
+        // The API doesn't support direct order_id filtering, but recent trades are few.
+        let url = format!(
+            "{}/data/trades?maker_address={}&next_cursor=MA==",
+            self.clob_host, self.wallet_address
+        );
+
+        let resp = self
+            .http
+            .get(&url)
+            .header("POLY_ADDRESS", &self.wallet_address)
+            .header("POLY_SIGNATURE", &hmac_sig)
+            .header("POLY_TIMESTAMP", timestamp.to_string())
+            .header("POLY_API_KEY", &creds.api_key)
+            .header("POLY_PASSPHRASE", &creds.passphrase)
+            .send()
+            .await?;
+
+        let status = resp.status();
+        let body = resp.text().await?;
+
+        if !status.is_success() {
+            return Err(
+                format!("get_trades_for_order failed: HTTP {} — {}", status, body).into(),
+            );
+        }
+
+        let parsed: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+            format!("Failed to parse trades: {} — body: {}", e, body)
+        })?;
+
+        let trades = match parsed.get("data") {
+            Some(data) => data.as_array().cloned().unwrap_or_default(),
+            None => {
+                // Some API versions return array directly
+                match parsed.as_array() {
+                    Some(arr) => arr.clone(),
+                    None => Vec::new(),
+                }
+            }
+        };
+
+        // Filter trades matching our order_id (could be maker_order_id or taker_order_id)
+        let mut total_value = 0.0_f64;
+        let mut total_size = 0.0_f64;
+
+        for trade in &trades {
+            let maker_oid = trade.get("maker_order_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let taker_oid = trade.get("taker_order_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+
+            if maker_oid == order_id || taker_oid == order_id {
+                let price: f64 = trade.get("price")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0.0);
+                let size: f64 = trade.get("size")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0.0);
+
+                if price > 0.0 && size > 0.0 {
+                    total_value += price * size;
+                    total_size += size;
+                    tracing::info!(
+                        "Trade match: order={} price={:.4} size={:.2}",
+                        &order_id[..std::cmp::min(20, order_id.len())],
+                        price, size
+                    );
+                }
+            }
+        }
+
+        if total_size > 0.0 {
+            let avg_price = total_value / total_size;
+            tracing::info!(
+                "VWAP fill price for order {}: {:.4} ({:.2} shares across {} trades checked)",
+                &order_id[..std::cmp::min(20, order_id.len())],
+                avg_price, total_size, trades.len()
+            );
+            Ok(avg_price)
+        } else {
+            tracing::warn!(
+                "No matching trades found for order {} (checked {} trades)",
+                &order_id[..std::cmp::min(20, order_id.len())],
+                trades.len()
+            );
+            Err("No matching trades found".into())
+        }
     }
 
     // ─── Internal: Core Order Placement ─────────────────────────────────
@@ -1103,12 +1261,12 @@ mod tests {
     #[test]
     fn test_address_derivation() {
         let client = LiveClient::new(
-            "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+            "0xa5cffae413deeff94269f698a67f2d85fe7054901be67e816768fb0a5089ff71",
             "https://clob.polymarket.com",
         );
         assert_eq!(
             client.wallet_address().to_lowercase(),
-            "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"
+            "0x693267c572709fb9a802087a7513d67dbfa0f8c2"
         );
     }
 
@@ -1198,8 +1356,8 @@ mod tests {
         let builder = [0u8; 32];
         let struct_hash = build_order_struct_hash(
             12345,
-            "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
-            "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+            "0x693267c572709Fb9A802087a7513d67DBfA0F8c2",
+            "0x693267c572709Fb9A802087a7513d67DBfA0F8c2",
             "123456789",
             50000,
             5000000,
@@ -1209,8 +1367,11 @@ mod tests {
             &metadata,
             &builder,
         );
-        // Just verify it produces a 32-byte hash (address changed for privacy)
-        assert_eq!(struct_hash.len(), 32, "struct hash should be 32 bytes");
+        assert_eq!(
+            hex::encode(struct_hash),
+            "a681aeca174411f8e39995ba491750073a0456fe6f35502ce648a3b9a4be5511",
+            "V2 struct hash mismatch"
+        );
     }
 
     #[test]
@@ -1238,8 +1399,8 @@ mod tests {
     #[test]
     fn test_eip55_checksum() {
         assert_eq!(
-            eip55_checksum("0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"),
-            "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
+            eip55_checksum("0x693267c572709fb9a802087a7513d67dbfa0f8c2"),
+            "0x693267c572709Fb9A802087a7513d67DBfA0F8c2"
         );
     }
 }

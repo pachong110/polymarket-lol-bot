@@ -9,8 +9,8 @@
 ///   3. Sell orders pass actual `shares` to the order client, not dollar amounts.
 ///   4. `price_low` reset every tick (not only after fill check), preventing stale lows
 ///      from triggering phantom fills.
-///   5. Ladder drift check fixed: absolute drift `|current - last| / last > threshold`
-///      so ladders refresh when price moves in EITHER direction.
+///   5. Ladder drift check: only refreshes UPWARD — if price rises >5% from last placement,
+///      ladder is re-placed higher. Downward moves are ignored (ladder stays to catch dip).
 ///   6. `has_position` checks by `market_key` (not token_id) — no orphaned positions
 ///      when the favorite team swaps.
 ///   7. `fill_count` resets after a configurable cooldown (not permanent block).
@@ -102,6 +102,15 @@ impl OrderBook {
         self.orders
             .iter()
             .filter(|(_, o)| o.status == "resting")
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Get resting order IDs for a specific market.
+    fn resting_ids_for_market(&self, market_key: &str) -> Vec<String> {
+        self.orders
+            .iter()
+            .filter(|(_, o)| o.market_key == market_key && o.status == "resting")
             .map(|(id, _)| id.clone())
             .collect()
     }
@@ -308,6 +317,39 @@ impl Executor {
     // Price Updates
     // ─────────────────────────────────────────────────────────────────────────
 
+    /// Auto-detect bankroll from exchange balance at startup.
+    /// Queries the CLOB API for actual pUSD balance and overrides the env var.
+    pub async fn auto_detect_bankroll(&mut self) {
+        if self.config.dry_run {
+            return;
+        }
+        let lc = match self.live_client.as_ref() {
+            Some(lc) => lc,
+            None => return,
+        };
+        match lc.get_balance().await {
+            Ok(balance) => {
+                let old = self.state.bankroll;
+                self.state.bankroll = balance;
+                self.state.save(&self.state_path);
+                tracing::info!(
+                    "💰 Auto-detected bankroll: ${:.2} (was ${:.2} from env/state)",
+                    balance, old
+                );
+                self.notifier.send(format!(
+                    "💰 <b>Bankroll auto-detected:</b> ${:.2}\n(was ${:.2} from config)",
+                    balance, old
+                ));
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "Could not auto-detect bankroll: {} — using ${:.2} from config",
+                    e, self.state.bankroll
+                );
+            }
+        }
+    }
+
     /// Called on every price tick from the capturer/WebSocket.
     pub fn on_price_update(&mut self, update: PriceUpdate) {
         let ms = self
@@ -407,7 +449,11 @@ impl Executor {
     /// Called on a timer (e.g. every 5s).
     pub async fn refresh_ladders(&mut self) {
         let now = now_secs();
-        let trade_size = round2(self.state.bankroll * self.config.position_pct);
+        // Option C sizing: use total capital (bankroll + open positions cost)
+        // This ensures all positions are sized equally regardless of fill order.
+        // After a win, sizes up (compounds). After a loss, sizes down (protects).
+        let total_capital = self.state.bankroll + self.state.open_positions_cost();
+        let trade_size = round2(total_capital * self.config.position_pct);
         let open_count = self.state.active_count();
 
         // ── Periodic status log (every 30s) ──
@@ -450,6 +496,15 @@ impl Executor {
         // ── Iterate markets ──
         let market_keys: Vec<String> = self.markets.keys().cloned().collect();
 
+        let mut skip_not_live = 0u32;
+        let mut skip_below_floor = 0u32;
+        let mut skip_not_favorite = 0u32;
+        let mut skip_fill_cooldown = 0u32;
+        let mut skip_max_positions = 0u32;
+        let mut skip_has_position = 0u32;
+        let mut skip_no_drift = 0u32;
+        let mut ladders_placed = 0u32;
+
         for market_key in market_keys {
             let ms = match self.markets.get(&market_key) {
                 Some(ms) => ms,
@@ -458,6 +513,7 @@ impl Executor {
 
             // Skip non-live markets
             if !ms.is_live {
+                skip_not_live += 1;
                 continue;
             }
 
@@ -481,12 +537,14 @@ impl Executor {
                         cancelled
                     );
                 }
+                skip_below_floor += 1;
                 continue;
             }
 
             // ── Not a favorite for NEW entries (but keep existing orders) ──
             if current_price < self.config.pre_drop_min {
                 // Don't place new ladders, but don't cancel existing orders either
+                skip_not_favorite += 1;
                 continue;
             }
 
@@ -508,25 +566,30 @@ impl Executor {
             };
 
             if effective_fill_count >= self.config.max_fills_per_market {
+                skip_fill_cooldown += 1;
                 continue;
             }
 
             // ── Max concurrent positions ──
             if open_count >= self.config.max_concurrent {
+                skip_max_positions += 1;
                 continue;
             }
 
             // ── Already have a position in this market ──
             // FIX #6: check by market_key, not token_id
             if self.state.has_position(&market_key) {
+                skip_has_position += 1;
                 continue;
             }
 
-            // ── Drift check: only re-place if price moved significantly ──
-            // FIX #5: use absolute drift so ladders refresh on moves in EITHER direction
+            // ── Drift check: only re-place if price moved significantly UPWARD ──
+            // Only refresh ladder when price RISES >5% from last placement.
+            // If price drops, ladder stays in place (it's catching the dip).
             if last_ladder_price > 0.0 {
-                let drift = ((current_price - last_ladder_price) / last_ladder_price).abs();
+                let drift = (current_price - last_ladder_price) / last_ladder_price;
                 if drift < self.config.ladder_price_drift {
+                    skip_no_drift += 1;
                     continue;
                 }
             }
@@ -538,8 +601,22 @@ impl Executor {
             }
 
             // Cancel existing orders for this market before placing new ones
+            // FIX #11b: Cancel specific market orders on exchange + locally
+            let order_ids_to_cancel = self.order_book.resting_ids_for_market(&market_key);
             self.order_book.cancel_market(&market_key);
+            if !self.config.dry_run && !order_ids_to_cancel.is_empty() {
+                let lc = self.live_client.as_ref().unwrap();
+                for oid in &order_ids_to_cancel {
+                    let _ = lc.cancel_order(oid).await;
+                }
+                tracing::info!(
+                    "Re-ladder {}: cancelled {} orders on exchange",
+                    market_key, order_ids_to_cancel.len()
+                );
+            }
+            // FIX #12b: Removed cancel_all safety net — it was nuking other markets' orders!
 
+            let mut orders_placed = 0u32;
             for (price, size_usd, _shares, level) in &levels {
                 if self.config.dry_run {
                     self.order_book.place_buy(
@@ -550,6 +627,7 @@ impl Executor {
                         *size_usd,
                         *level,
                     );
+                    orders_placed += 1;
                 } else {
                     // LIVE: place via API, then track locally
                     match self
@@ -565,6 +643,7 @@ impl Executor {
                                 *size_usd,
                                 *level,
                             );
+                            orders_placed += 1;
                         }
                         None => {
                             tracing::error!(
@@ -578,21 +657,40 @@ impl Executor {
                 }
             }
 
-            // Update last ladder price
-            if let Some(ms_mut) = self.markets.get_mut(&market_key) {
-                ms_mut.last_ladder_price = current_price;
-            }
+            // FIX #12: Only mark as ladered if at least one order succeeded
+            if orders_placed > 0 {
+                if let Some(ms_mut) = self.markets.get_mut(&market_key) {
+                    ms_mut.last_ladder_price = current_price;
+                }
 
-            let level_str: String = levels
-                .iter()
-                .map(|(p, s, _, l)| format!("L{}:${:.1}@{:.2}", l, s, p))
-                .collect::<Vec<_>>()
-                .join(", ");
+                let level_str: String = levels
+                    .iter()
+                    .map(|(p, s, _, l)| format!("L{}:${:.1}@{:.2}", l, s, p))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                tracing::info!(
+                    "Ladder placed: {} @ {:.3} → [{}] ({}/{})",
+                    market_key,
+                    current_price,
+                    level_str,
+                    orders_placed,
+                    levels.len()
+                );
+                ladders_placed += 1;
+            } else {
+                tracing::warn!(
+                    "Ladder FAILED: {} @ {:.3} — all {} orders rejected",
+                    market_key, current_price, levels.len()
+                );
+            }
+        }
+
+        // ── Summary log (every cycle) ──
+        if ladders_placed > 0 || skip_no_drift > 0 {
             tracing::info!(
-                "Ladder placed: {} @ {:.3} → [{}]",
-                market_key,
-                current_price,
-                level_str
+                "Ladder summary: {} placed, skipped: {} no_drift, {} not_fav, {} not_live, {} has_pos, {} max_pos, {} fill_cd, {} floor",
+                ladders_placed, skip_no_drift, skip_not_favorite, skip_not_live,
+                skip_has_position, skip_max_positions, skip_fill_cooldown, skip_below_floor
             );
         }
     }
@@ -603,7 +701,45 @@ impl Executor {
 
     /// Handle a fill event from the User WebSocket (instant, <100ms).
     /// This is the PRIMARY fill detection path.
+    ///
+    /// Two-phase settlement:
+    ///   MATCHED  → open position with settled=false (tokens not yet on-chain)
+    ///   CONFIRMED → mark position settled=true (tokens available, can sell)
     pub async fn on_ws_fill(&mut self, fill: crate::user_ws::FillEvent) {
+        // ── Phase 2: CONFIRMED event — mark existing position as settled ──
+        if fill.status == "CONFIRMED" {
+            // Find the position that has this order's token_id (or market_key via order book)
+            // First try order book (may still have the filled order record)
+            let market_key = self.order_book.get_order(&fill.order_id)
+                .map(|o| o.market_key.clone())
+                .or_else(|| {
+                    // Order already cleaned up — find position by token_id
+                    self.state.positions.iter()
+                        .find(|(_, p)| p.status == "open" && !p.settled && p.token_id == fill.asset_id)
+                        .map(|(k, _)| k.clone())
+                });
+
+            if let Some(mk) = market_key {
+                if let Some(pos) = self.state.positions.get_mut(&mk) {
+                    if !pos.settled {
+                        pos.settled = true;
+                        self.state.save(&self.state_path);
+                        tracing::info!(
+                            "✅ CONFIRMED: {} — tokens settled, selling enabled",
+                            mk
+                        );
+                    }
+                }
+            } else {
+                tracing::debug!(
+                    order_id = %fill.order_id,
+                    "CONFIRMED for unknown position, ignoring"
+                );
+            }
+            return;
+        }
+
+        // ── Phase 1: MATCHED event — open position ──
         // Find the order in our order book
         let order = match self.order_book.get_order(&fill.order_id) {
             Some(o) if o.status == "resting" => o.clone(),
@@ -809,15 +945,19 @@ impl Executor {
             (ms.token_id.clone(), ms.fav_team.clone(), pre_drop)
         };
 
-        // ── Cancel remaining resting orders for this market ON THE EXCHANGE ──
-        // This ensures unfilled ladder levels don't linger after a fill.
-        let remaining_local = self.order_book.cancel_market(market_key);
-        if !self.config.dry_run && remaining_local > 0 {
+        // ── Cancel remaining resting orders for this market only ──
+        // Other markets' ladders stay untouched.
+        let order_ids_to_cancel = self.order_book.resting_ids_for_market(market_key);
+        let _remaining_local = self.order_book.cancel_market(market_key);
+        if !self.config.dry_run && !order_ids_to_cancel.is_empty() {
             tracing::info!(
                 "Cancelling {} remaining ladder orders on EXCHANGE for {}",
-                remaining_local, market_key
+                order_ids_to_cancel.len(), market_key
             );
-            self.cancel_all_on_exchange().await;
+            let lc = self.live_client.as_ref().unwrap();
+            for oid in &order_ids_to_cancel {
+                let _ = lc.cancel_order(oid).await;
+            }
         }
 
         let stop_price = round2(avg_entry * (1.0 - self.config.stop_loss_pct));
@@ -835,6 +975,7 @@ impl Executor {
             entry_time: now_secs(),
             levels_hit: levels_hit.clone(),
             status: "open".to_string(),
+            settled: self.config.dry_run, // dry_run = instant settle; live = wait for CONFIRMED
         };
 
         // FIX #9: open_position deducts bankroll and saves atomically
@@ -965,27 +1106,68 @@ impl Executor {
 
         for market_key in open_keys {
             // Get current price from market state
-            let current_price = match self.markets.get(&market_key) {
-                Some(ms) => ms.current_price,
+            // FIX: current_price tracks the FAVORITE, which can swap mid-game.
+            // If our position's token is no longer the favorite, we need to
+            // use (1.0 - current_price) to approximate our token's price.
+            let (raw_price, ms_token_id) = match self.markets.get(&market_key) {
+                Some(ms) => (ms.current_price, ms.token_id.clone()),
                 None => continue,
             };
 
-            if current_price <= 0.0 {
+            if raw_price <= 0.0 {
                 continue;
             }
 
-            let pos = match self.state.positions.get(&market_key) {
-                Some(p) if p.status == "open" => p,
-                _ => continue,
-            };
+            // Extract position data (immutable borrow scope)
+            let (current_price, elapsed, is_settled, stop_price, entry_price, pre_drop_price) = {
+                let pos = match self.state.positions.get(&market_key) {
+                    Some(p) if p.status == "open" => p,
+                    _ => continue,
+                };
 
-            let elapsed = now_secs() - pos.entry_time;
+                // If the favorite swapped, current_price is tracking the OTHER token.
+                // Our position's token price ≈ 1.0 - favorite_price.
+                let current_price = if pos.token_id == ms_token_id {
+                    raw_price
+                } else {
+                    let flipped = (1.0 - raw_price).max(0.01);
+                    tracing::debug!(
+                        "⚠️ Favorite swapped for {} — using flipped price {:.4} (raw fav={:.4})",
+                        market_key, flipped, raw_price
+                    );
+                    flipped
+                };
+
+                let elapsed = now_secs() - pos.entry_time;
+                (current_price, elapsed, pos.settled, pos.stop_price, pos.entry_price, pos.pre_drop_price)
+            }; // pos borrow ends here
+
+            // ── FIX #14: Wait for on-chain settlement before any sell attempt ──
+            // Tokens aren't available until CONFIRMED event (~9-12s on Polygon).
+            // Skip exit checks until settled=true (set by CONFIRMED ws event).
+            // Fallback: auto-settle after 15s in case CONFIRMED ws event was missed.
+            if !is_settled {
+                if elapsed >= 15.0 {
+                    // Fallback: assume settled after 15s even without CONFIRMED event
+                    if let Some(pos_mut) = self.state.positions.get_mut(&market_key) {
+                        pos_mut.settled = true;
+                        tracing::warn!(
+                            "⚠️ Auto-settling {} after 15s (CONFIRMED event missed?)",
+                            market_key
+                        );
+                    }
+                    self.state.save(&self.state_path);
+                } else {
+                    continue;
+                }
+            }
 
             // ── Exit 1: Stop Loss ──
             // FIX #8: use current_price, not stale price_low
-            if current_price <= pos.stop_price {
-                self.close_position(&market_key, current_price, "stop")
-                    .await;
+            if current_price <= stop_price {
+                if !self.close_position(&market_key, current_price, "stop").await {
+                    continue; // sell failed, position kept — retry next cycle
+                }
                 continue;
             }
 
@@ -995,38 +1177,42 @@ impl Executor {
             }
 
             // ── Exit 2: Profit Target ──
-            let target_price = pos.entry_price * (1.0 + self.config.profit_target);
+            let target_price = entry_price * (1.0 + self.config.profit_target);
             if current_price >= target_price {
-                self.close_position(&market_key, current_price, "profit_target")
-                    .await;
+                if !self.close_position(&market_key, current_price, "profit_target").await {
+                    continue; // sell failed, position kept — retry next cycle
+                }
                 continue;
             }
 
             // ── Exit 3: Recovery (price returned to near pre-drop level) ──
-            if pos.pre_drop_price > 0.0
-                && current_price >= pos.pre_drop_price * self.config.recovery_pct
+            if pre_drop_price > 0.0
+                && current_price >= pre_drop_price * self.config.recovery_pct
             {
-                self.close_position(&market_key, current_price, "recovery")
-                    .await;
+                if !self.close_position(&market_key, current_price, "recovery").await {
+                    continue; // sell failed, position kept — retry next cycle
+                }
                 continue;
             }
 
             // ── Exit 4: Max Hold Time ──
             if elapsed >= self.config.max_hold_secs {
-                self.close_position(&market_key, current_price, "max_hold")
-                    .await;
+                if !self.close_position(&market_key, current_price, "max_hold").await {
+                    continue; // sell failed, position kept — retry next cycle
+                }
                 continue;
             }
         }
     }
 
     /// Close a position: sell shares, update state, notify.
-    async fn close_position(&mut self, market_key: &str, exit_price: f64, reason: &str) {
+    /// Returns false if sell failed and position should NOT be closed (retry later).
+    async fn close_position(&mut self, market_key: &str, exit_price: f64, reason: &str) -> bool {
         // Snapshot position data before mutating state
         let (token_id, fav_team, entry_price, size_usd, shares, levels_hit) = {
             let pos = match self.state.positions.get(market_key) {
                 Some(p) => p,
-                None => return,
+                None => return true, // no position = nothing to do
             };
             (
                 pos.token_id.clone(),
@@ -1039,25 +1225,61 @@ impl Executor {
         };
 
         // FIX #3: In live mode, sell actual SHARES (not dollar amount)
-        if !self.config.dry_run {
-            if self
-                .place_live_sell(&token_id, exit_price, shares)
-                .await
-                .is_none()
-            {
-                tracing::error!(
-                    market = %market_key,
-                    shares = %shares,
-                    "Failed to place sell order — closing locally anyway"
-                );
+        // FIX #10: Use actual fill price from exchange for accurate bankroll tracking
+        // FIX #13: If sell fails entirely (balance not settled), DON'T close — retry later
+        let actual_exit_price = if !self.config.dry_run {
+            // Retry sell up to 3 times with increasing delay (balance may not be settled yet)
+            let mut sell_result = None;
+            for attempt in 0..3 {
+                if attempt > 0 {
+                    let delay_ms = 1000 * (attempt as u64); // 1s, 2s
+                    tracing::info!(
+                        "Sell retry #{} for {} (waiting {}ms for settlement)",
+                        attempt + 1, market_key, delay_ms
+                    );
+                    tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
+                }
+                sell_result = self.place_live_sell(&token_id, exit_price, shares).await;
+                if sell_result.is_some() {
+                    break;
+                }
+                // Check if the error was "not enough balance" — if so, retry
+                // place_live_sell returns None on failure, so we just retry
             }
-        }
 
-        // FIX #2: PnL based on actual shares
+            match sell_result {
+                Some(real_price) => {
+                    tracing::info!(
+                        "Using actual fill price {:.4} (ws_price was {:.4}, diff={:.4})",
+                        real_price, exit_price, (real_price - exit_price).abs()
+                    );
+                    real_price
+                }
+                None => {
+                    // SELL COMPLETELY FAILED after retries — do NOT close the position
+                    tracing::error!(
+                        "❌ SELL FAILED after 3 attempts for {} ({:.1} shares) — position NOT closed, will retry next cycle",
+                        market_key, shares
+                    );
+                    self.notifier.send(format!(
+                        "❌ <b>SELL FAILED</b> {}\n\
+                         Shares: {:.1}, Entry: {:.4}\n\
+                         Reason: {}\n\
+                         Will retry next monitor cycle.",
+                        market_key, shares, entry_price, reason
+                    ));
+                    return false; // Signal: position NOT closed
+                }
+            }
+        } else {
+            exit_price
+        };
+
+        // FIX #2: PnL based on actual shares + actual fill price
         // close_position returns (pnl_usd, pnl_pct)
-        let (pnl_usd, pnl_pct) = match self.state.close_position(market_key, exit_price) {
+        let (pnl_usd, pnl_pct) = match self.state.close_position(market_key, actual_exit_price) {
             Some(result) => result,
-            None => return,
+            None => return true, // position already gone
         };
 
         // FIX #9: save immediately after close
@@ -1070,7 +1292,7 @@ impl Executor {
             "{} CLOSE {} | exit={:.4} | P&L={:+.1}% (${:+.2}) | reason={} | bankroll=${:.2}",
             emoji,
             market_key,
-            exit_price,
+            actual_exit_price,
             pnl_pct,
             pnl_usd,
             reason,
@@ -1084,7 +1306,7 @@ impl Executor {
             &fav_team,
             &token_id,
             entry_price,
-            Some(exit_price),
+            Some(actual_exit_price),
             Some(pnl_pct),
             size_usd,
             shares,
@@ -1113,7 +1335,7 @@ impl Executor {
              📊 <b>Market:</b> <code>{market_key}</code>\n\
              👥 <b>Side:</b> {fav_team}\n\
              💰 <b>Entry:</b> {entry_price:.4}\n\
-             💰 <b>Exit:</b> {exit_price:.4}\n\
+             💰 <b>Exit:</b> {actual_exit_price:.4}\n\
              📊 <b>P&L:</b> {pnl_pct:+.1}% (${pnl_usd:+.2})\n\
              📋 <b>Reason:</b> {reason_str}\n\
              ━━━━━━━━━━━━━━━━━━\n\
@@ -1125,6 +1347,8 @@ impl Executor {
             w = self.state.wins,
             l = self.state.losses,
         ));
+
+        true // position successfully closed
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -1153,21 +1377,66 @@ impl Executor {
     /// Place a live SELL order via the Polymarket CLOB API.
     /// Uses FAK (Fill-And-Kill) at price 0.01 for instant market sell.
     /// Fills against best bids walking down the book. Price 0.01 = "accept any bid".
+    /// Returns the actual fill price from the exchange (or None if failed).
+    ///
+    /// FIX: The order's `price` field returns the LIMIT price (0.01), NOT the execution price.
+    /// We must query /data/trades to get the real fill price, or compute it from size_matched
+    /// and the trade amount.
     async fn place_live_sell(
         &self,
         token_id: &str,
         _exit_price: f64,
         shares: f64,
-    ) -> Option<String> {
+    ) -> Option<f64> {
         let lc = self.live_client.as_ref()?;
         if shares < 5.0 { return None; }
         // FAK at 0.01 = market sell. Fills at best available bids instantly.
         let sell_price = 0.01;
         tracing::info!("LIVE SELL (FAK): token={}..., price={:.2} (market), shares={:.1}",
             &token_id[..std::cmp::min(16, token_id.len())], sell_price, shares);
-        match lc.place_order(token_id, sell_price, shares, Side::Sell, false, "FAK").await {
-            Ok(oid) => Some(oid),
-            Err(e) => { tracing::error!("Live SELL (FAK) failed: {}", e); None }
+        let order_id = match lc.place_order(token_id, sell_price, shares, Side::Sell, false, "FAK").await {
+            Ok(oid) => oid,
+            Err(e) => { tracing::error!("Live SELL (FAK) failed: {}", e); return None; }
+        };
+
+        // Wait for settlement, then query trades to get REAL fill price.
+        // The order's `price` field is just the limit price (0.01 for FAK), NOT execution price.
+        tokio::time::sleep(tokio::time::Duration::from_millis(1500)).await;
+
+        // Strategy: Query /data/trades filtered by our order_id to get actual execution price.
+        // The trades endpoint returns individual fills with the real price.
+        match lc.get_trades_for_order(&order_id).await {
+            Ok(avg_price) if avg_price > 0.0 => {
+                tracing::info!("SELL CONFIRMED (trades API): order={} avg_fill_price={:.4}",
+                    &order_id[..std::cmp::min(20, order_id.len())], avg_price);
+                Some(avg_price)
+            }
+            _ => {
+                // Fallback: query order to confirm it matched, then use WS price
+                match lc.get_order_by_id(&order_id).await {
+                    Ok(order) => {
+                        let matched: f64 = order.size_matched.parse().unwrap_or(0.0);
+                        if matched > 0.0 {
+                            tracing::info!(
+                                "SELL order matched {:.2} shares but trades API unavailable — using WS price",
+                                matched
+                            );
+                            // Return None so caller uses the WebSocket exit_price (which is the
+                            // current market midpoint — much better than 0.01)
+                            None
+                        } else {
+                            tracing::warn!("SELL order {} status={} matched=0 — sell may have failed",
+                                &order_id[..std::cmp::min(20, order_id.len())], order.status);
+                            None
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("Could not query sell order {}: {} — using WebSocket price",
+                            &order_id[..std::cmp::min(20, order_id.len())], e);
+                        None
+                    }
+                }
+            }
         }
     }
 
@@ -1359,12 +1628,12 @@ mod tests {
     fn test_config() -> Config {
         Config {
             position_pct: 0.25,
-            ladder_levels: vec![-0.12, -0.25],
+            ladder_levels: vec![-0.08, -0.20],
             level_weights: vec![0.50, 0.50],
             ladder_price_drift: 0.05,
             pre_drop_min: 0.70,
             price_floor: 0.40,
-            max_concurrent: 3,
+            max_concurrent: 2,
             max_fills_per_market: 2,
             stop_loss_pct: 0.20,
             profit_target: 0.10,
