@@ -120,8 +120,8 @@ The bot exploits **mean-reversion on heavy favorites** in LoL esports markets. W
 │  │  │  (place    │  │  (WS +     │  │  (TP/SL/    │    │        │
 │  │  │  orders)   │  │  REST)     │  │  MaxHold)   │    │        │
 │  │  └─────┬──────┘  └─────┬──────┘  └──────┬──────┘    │        │
-│  │        │                │               │           │        │
-│  │        ▼                ▼               ▼           │        │
+│  │        │               │                │           │        │
+│  │        ▼               ▼                ▼           │        │
 │  │  ┌─────────────────────────────────────────────┐    │        │
 │  │  │            LiveClient (CLOB API)            │    │        │
 │  │  │                                             │    │        │
