@@ -36,8 +36,8 @@ The bot exploits **mean-reversion on heavy favorites** in LoL esports markets. W
 │  Gen.G favorite at 0.85 (85% implied probability)       │
 │                                                         │
 │  Bot places:                                            │
-│    L0: BUY 6 shares @ 0.75 (-12% dip)  [$4.56]         │
-│    L1: BUY 7 shares @ 0.64 (-25% dip)  [$4.56]         │
+│    L0: BUY 6 shares @ 0.75 (-12% dip)  [$4.56]          │
+│    L1: BUY 7 shares @ 0.64 (-25% dip)  [$4.56]          │
 │                                                         │
 │  If L0 fills (price dips to 0.75):                      │
 │    → Cancel L1 on exchange                              │
@@ -98,40 +98,40 @@ The bot exploits **mean-reversion on heavy favorites** in LoL esports markets. W
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
-│                         MAIN (tokio runtime)                     │
+│                         MAIN (tokio runtime)                    │
 ├─────────────────────────────────────────────────────────────────┤
-│                                                                  │
-│  ┌─────────────┐  ┌──────────────┐  ┌──────────────┐           │
-│  │  Discovery   │  │  WS Capturer │  │   User WS    │           │
-│  │  (Task 1)    │  │  (Task 2)    │  │  (Task 3)    │           │
-│  │              │  │              │  │              │           │
-│  │ Gamma API    │  │ Market WS    │  │ User WS      │           │
-│  │ every 60s    │  │ price feed   │  │ fill events   │           │
-│  │ find markets │  │ 50-100ms     │  │ ~50ms detect  │           │
-│  └──────┬───────┘  └──────┬───────┘  └──────┬───────┘           │
-│         │                  │                  │                   │
-│         ▼                  ▼                  ▼                   │
+│                                                                 │
+│  ┌─────────────┐  ┌──────────────┐  ┌──────────────┐            │
+│  │  Discovery  │  │  WS Capturer │  │   User WS    │            │
+│  │  (Task 1)   │  │  (Task 2)    │  │  (Task 3)    │            │
+│  │             │  │              │  │              │            │
+│  │ Gamma API   │  │ Market WS    │  │ User WS      │            │
+│  │ every 60s   │  │ price feed   │  │ fill events  │            │ 
+│  │ find markets│  │ 50-100ms     │  │ ~50ms detect │            │
+│  └──────┬──────┘  └──────┬───────┘  └──────┬───────┘            │
+│         │                │                 │                    │
+│         ▼                ▼                 ▼                    │
 │  ┌─────────────────────────────────────────────────────┐        │
-│  │              EXECUTOR (Task 4 — main loop)           │        │
-│  │                                                      │        │
-│  │  ┌────────────┐  ┌────────────┐  ┌──────────────┐  │        │
-│  │  │  Ladder    │  │   Fill     │  │  Position    │  │        │
-│  │  │  Refresh   │  │  Detection │  │  Monitor     │  │        │
-│  │  │  (place    │  │  (WS +     │  │  (TP/SL/    │  │        │
-│  │  │  orders)   │  │  REST)     │  │  MaxHold)   │  │        │
-│  │  └─────┬──────┘  └─────┬──────┘  └──────┬──────┘  │        │
-│  │        │                │                 │         │        │
-│  │        ▼                ▼                 ▼         │        │
-│  │  ┌─────────────────────────────────────────────┐   │        │
-│  │  │            LiveClient (CLOB API)             │   │        │
-│  │  │                                             │   │        │
-│  │  │  • EIP-712 order signing (secp256k1)        │   │        │
-│  │  │  • HMAC-SHA256 API authentication           │   │        │
-│  │  │  • Place/Cancel/Query orders                │   │        │
-│  │  │  • GTC limit buys, FAK sells               │   │        │
-│  │  └─────────────────────────────────────────────┘   │        │
+│  │              EXECUTOR (Task 4 — main loop)          │        │
+│  │                                                     │        │
+│  │  ┌────────────┐  ┌────────────┐  ┌─────────────┐    │        │
+│  │  │  Ladder    │  │   Fill     │  │  Position   │    │        │
+│  │  │  Refresh   │  │  Detection │  │  Monitor    │    │        │
+│  │  │  (place    │  │  (WS +     │  │  (TP/SL/    │    │        │
+│  │  │  orders)   │  │  REST)     │  │  MaxHold)   │    │        │
+│  │  └─────┬──────┘  └─────┬──────┘  └──────┬──────┘    │        │
+│  │        │                │               │           │        │
+│  │        ▼                ▼               ▼           │        │
+│  │  ┌─────────────────────────────────────────────┐    │        │
+│  │  │            LiveClient (CLOB API)            │    │        │
+│  │  │                                             │    │        │
+│  │  │  • EIP-712 order signing (secp256k1)        │    │        │
+│  │  │  • HMAC-SHA256 API authentication           │    │        │
+│  │  │  • Place/Cancel/Query orders                │    │        │
+│  │  │  • GTC limit buys, FAK sells                │    │        │
+│  │  └─────────────────────────────────────────────┘    │        │
 │  └─────────────────────────────────────────────────────┘        │
-│                                                                  │
+│                                                                 │
 │  ┌──────────────┐  ┌──────────────┐                             │
 │  │  Telegram    │  │  Trade Log   │                             │
 │  │  (async,     │  │  (JSON lines │                             │
